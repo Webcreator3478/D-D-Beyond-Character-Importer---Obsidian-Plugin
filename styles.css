@@ -62,7 +62,7 @@
 	border-color: #ef4444;
 }
 
-/* ─── HP Tracker widget (dnd-hp-tracker code block) ───────────────────────── */
+/* ─── HP Tracker widget (dnd-hp-tracker code block) ─────────────────────────── */
 
 .dndbi-hp-widget {
 	font-family: var(--font-interface, sans-serif);
@@ -323,7 +323,7 @@
 	border-bottom: 1px solid var(--background-modifier-border);
 }
 
-/* ─── 5etools Data Popup Modal ────────────────────────────────────────────── */
+/* ─── 5etools Data Popup Modal ───────────────────────────────────────────────── */
 
 .dndbi-5e-modal-content {
 	white-space: pre-wrap;
@@ -333,7 +333,7 @@
 	overflow-y: auto;
 }
 
-/* ─── Import Modal ────────────────────────────────────────────────────────── */
+/* ─── Import Modal ─────────────────────────────────────────────────────────────── */
 
 .dndbi-import-input {
 	width: 100%;
@@ -348,7 +348,7 @@
 	justify-content: flex-end;
 }
 
-/* ─── HP Tracker Modal ────────────────────────────────────────────────────── */
+/* ─── HP Tracker Modal ────────────────────────────────────────────────────────────── */
 
 .dndbi-hpmodal-display {
 	background: var(--background-secondary);
@@ -405,7 +405,7 @@
 	font-size: 14px;
 }
 
-/* ─── Dice Roller Modal ───────────────────────────────────────────────────── */
+/* ─── Dice Roller Modal ───────────────────────────────────────────────────────────── */
 
 .dndbi-dice-btn-grid {
 	display: flex;
@@ -503,7 +503,7 @@
 	font-size: 12px;
 }
 
-/* ─── Full Character Sheet Modal ──────────────────────────────────────────── */
+/* ─── Full Character Sheet Modal ───────────────────────────────────────────────── */
 
 /* Modal sizing is applied via modalEl.setCssStyles in constructor */
 
@@ -1046,24 +1046,35 @@
 
 .dndbi-cs-slot-pips {
 	display: flex;
-	gap: 5px;
+	gap: 6px;
 }
 
-.dndbi-cs-spell-pip {
-	width: 18px;
-	height: 18px;
+/* Obsidian styles every <button> (height, padding, grey background), which made the
+   slot pips oval and made available and used slots look identical. These rules are
+   scoped to the pips container so they win over the default button styles.
+   Available slot = solid accent circle, used slot = empty circle. */
+.dndbi-cs-slot-pips .dndbi-cs-spell-pip {
+	box-sizing: border-box;
+	width: 20px;
+	height: 20px;
+	min-width: 20px;
+	padding: 0;
 	border-radius: 50%;
 	border: 2px solid var(--interactive-accent);
+	background-color: var(--interactive-accent);
+	box-shadow: none;
 	cursor: pointer;
-	transition: background 0.15s;
+	transition: background-color 0.15s, opacity 0.15s;
 }
 
-.dndbi-cs-spell-pip.is-used {
-	background: var(--background-modifier-border);
+.dndbi-cs-slot-pips .dndbi-cs-spell-pip:hover {
+	opacity: 0.8;
+	background-color: var(--interactive-accent);
 }
 
-.dndbi-cs-spell-pip.is-available {
-	background: var(--interactive-accent);
+.dndbi-cs-slot-pips .dndbi-cs-spell-pip--used,
+.dndbi-cs-slot-pips .dndbi-cs-spell-pip--used:hover {
+	background-color: transparent;
 }
 
 .dndbi-cs-slot-rest-btn {
@@ -1122,6 +1133,7 @@
 	color: var(--text-muted);
 }
 
+/* "C" badge = concentration spell */
 .dndbi-cs-spell-conc {
 	font-size: 10px;
 	color: #f59e0b;
@@ -1129,6 +1141,7 @@
 	border: 1px solid #f59e0b;
 	border-radius: 3px;
 	padding: 0 3px;
+	cursor: help;
 }
 
 .dndbi-cs-spell-desc {
@@ -1255,7 +1268,21 @@
 	margin-left: 8px;
 }
 
-/* Class features */
+/* Sub-headings inside Features & Traits: Class Features / Features / Traits */
+.dndbi-cs-subsect-hdr {
+	font-size: 14px;
+	font-weight: 700;
+	color: var(--text-normal);
+	border-bottom: 2px solid var(--interactive-accent);
+	padding-bottom: 3px;
+	margin: 16px 0 8px 0;
+}
+
+.dndbi-cs-subsect-hdr:first-of-type {
+	margin-top: 0;
+}
+
+/* Class name + level line under "Class Features" */
 .dndbi-cs-cls-hdr {
 	font-size: 12px;
 	font-weight: 700;
@@ -1396,9 +1423,6 @@
 /* equipment row unequipped */
 .dndbi-cs-eq-row--unequipped { opacity: 0.55; }
 
-/* spell slot pip used */
-.dndbi-cs-spell-pip--used   { background: var(--background-modifier-border); }
-
 /* HP bar fill color states (BEM on bar-fill) */
 .dndbi-cs-bar-fill.is-high  { background: #4ade80; }
 .dndbi-cs-bar-fill.is-mid   { background: #eab308; }
@@ -1416,7 +1440,7 @@
     color: var(--text-on-accent);
 }
 
-/* ─── Missing elements used in main.ts ──────────────────────────────────────*/
+/* ─── Missing elements used in main.ts ────────────────────────────────────────────────────────*/
 
 /* HP heal/dmg buttons inside FullCharacterSheetModal (different from dndbi-hp-*) */
 .dndbi-cs-heal-btn {
