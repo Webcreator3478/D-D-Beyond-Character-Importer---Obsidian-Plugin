@@ -46,6 +46,9 @@ interface CharacterAction {
 	range: string;
 	notes: string;
 	isSpell: boolean;
+	// Set for weapons: lets the Interactive Sheet show or hide the attack when the
+	// item is equipped / unequipped, without fetching from D&D Beyond again.
+	itemKey?: string;
 }
 
 // ─── Typed interfaces for D&D Beyond API response ─────────────────────────────
@@ -76,10 +79,17 @@ interface DdbModifiers {
 	condition?: DdbModifier[];
 }
 
+interface DdbHigherLevel {
+	level?: number;
+	typeId?: number;
+	dice?: { diceString?: string | null } | null;
+}
+
 interface DdbSpellModifier {
 	type?: string;
 	subType?: string;
 	die?: { diceString?: string | null } | null;
+	atHigherLevels?: { higherLevelDefinitions?: DdbHigherLevel[] } | null;
 }
 
 interface DdbRange {
@@ -101,7 +111,9 @@ interface DdbDefinition {
 	saveDcAbilityId?: number | null;
 	scaleType?: string | null;
 	modifiers?: DdbSpellModifier[];
-	atHigherLevels?: { additionalAttacks?: unknown[] } | null;
+	conditions?: Array<{ conditionId?: number }>;
+	tags?: string[];
+	atHigherLevels?: { additionalAttacks?: unknown[]; higherLevelDefinitions?: DdbHigherLevel[] } | null;
 }
 
 // Inventory items. Note: for items `range` / `longRange` are plain numbers.
@@ -327,6 +339,16 @@ function profBonus(level: number): number {
 
 function slugify(s: string | undefined | null): string {
 	return (s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+function ordinal(n: number): string {
+	const names = ["0th", "1st", "2nd", "3rd"];
+	return names[n] ?? `${n}th`;
+}
+
+// Key used to remember whether an item is equipped in the Interactive Sheet.
+function itemKeyOf(name: string | undefined): string {
+	return (name ?? "unknown").toLowerCase().replace(/\s+/g, "-");
 }
 
 function getStatValue(
@@ -801,10 +823,117 @@ function itemWeight(def: DdbItemDefinition, qty: number): number | null {
 	return (def.weight * qty) / bundle;
 }
 
+// With includeCustomItems=true D&D Beyond already lists custom items inside
+// `inventory` as well as in `customItems`. Only keep the ones not already there,
+// otherwise a Crystal Orb or a Diamond would show up twice.
+function uniqueCustomItems(char: DdbCharacter): DdbCustomItem[] {
+	const owned = new Set((char.inventory ?? []).map((i) => (i.definition?.name ?? "").toLowerCase()));
+	return (char.customItems ?? []).filter((c) => !owned.has((c.name ?? "").toLowerCase()));
+}
+
 const DAMAGE_TYPES: Record<number, string> = {
 	1: "Bludgeoning", 2: "Piercing", 3: "Slashing", 4: "Necrotic", 5: "Acid", 6: "Cold",
 	7: "Fire", 8: "Lightning", 9: "Poison", 10: "Psychic", 11: "Radiant", 12: "Thunder", 13: "Force",
 };
+
+const CONDITION_NAMES: Record<number, string> = {
+	1: "Blinded", 2: "Charmed", 3: "Deafened", 4: "Exhaustion", 5: "Frightened",
+	6: "Grappled", 7: "Incapacitated", 8: "Invisible", 9: "Paralyzed", 10: "Petrified",
+	11: "Poisoned", 12: "Prone", 13: "Restrained", 14: "Stunned", 15: "Unconscious",
+};
+
+// ─── Spell damage helpers ───────────────────────────────────────────────────────────
+
+function parseDice(s: string): { count: number; sides: number } | null {
+	const m = s.match(/^(\d+)d(\d+)$/);
+	return m ? { count: parseInt(m[1], 10), sides: parseInt(m[2], 10) } : null;
+}
+
+// base + extra * times, merged into one dice string when the die size matches.
+function addDice(base: string, extra: string, times: number): string {
+	if (times <= 0) return base;
+	const b = parseDice(base);
+	const e = parseDice(extra);
+	if (b && e && b.sides === e.sides) return `${b.count + e.count * times}d${b.sides}`;
+	return base + Array.from({ length: times }, () => `+${extra}`).join("");
+}
+
+function damageModifier(def: DdbDefinition): DdbSpellModifier | undefined {
+	return (def.modifiers ?? []).find((m) => m.type === "damage" && m.die?.diceString);
+}
+
+// Upcast / level-scaling entries that carry dice.
+function diceEntries(def: DdbDefinition, mod: DdbSpellModifier | undefined): DdbHigherLevel[] {
+	const fromMod = (mod?.atHigherLevels?.higherLevelDefinitions ?? []).filter((h) => !!h.dice?.diceString);
+	if (fromMod.length) return fromMod;
+	return (def.atHigherLevels?.higherLevelDefinitions ?? []).filter((h) => !!h.dice?.diceString);
+}
+
+// A leveled spell whose damage grows with the slot used (Earth Tremor, Spray of Cards).
+// D&D Beyond lists these once for every slot level they can be cast at.
+function canUpcastDamage(def: DdbDefinition): boolean {
+	if ((def.level ?? 0) === 0) return false;
+	const mod = damageModifier(def);
+	return !!mod && diceEntries(def, mod).length > 0;
+}
+
+// Damage dice of a spell. Cantrips scale with character level only when the spell's
+// data says its damage dice grow (Finger Guns only grows its range, so it stays 2d6).
+// Leveled spells grow with the slot level they are cast at.
+function spellDamageAt(def: DdbDefinition, charLevel: number, castLevel?: number): { dice: string | null; type: string } {
+	const mod = damageModifier(def);
+	const base = mod?.die?.diceString;
+	if (!mod || !base) return { dice: null, type: "" };
+	let dice = base;
+	const spellLevel = def.level ?? 0;
+	const entries = diceEntries(def, mod);
+	if (spellLevel === 0) {
+		if (def.scaleType === "characterlevel") {
+			if (entries.length) {
+				const reached = entries
+					.filter((h) => (h.level ?? 0) <= charLevel)
+					.sort((a, b) => (a.level ?? 0) - (b.level ?? 0));
+				const top = reached[reached.length - 1];
+				const topDice = top?.dice?.diceString;
+				if (top && topDice) {
+					const baseP = parseDice(base);
+					const topP = parseDice(topDice);
+					// A bigger dice count is the full damage at that level; otherwise it is an add-on.
+					dice = baseP && topP && topP.count > baseP.count ? topDice : addDice(base, topDice, reached.length);
+				}
+			} else if ((def.atHigherLevels?.higherLevelDefinitions ?? []).length === 0 && (def.atHigherLevels?.additionalAttacks?.length ?? 0) === 0) {
+				const mult = 1 + (charLevel >= 5 ? 1 : 0) + (charLevel >= 11 ? 1 : 0) + (charLevel >= 17 ? 1 : 0);
+				const p = parseDice(base);
+				if (p) dice = `${p.count * mult}d${p.sides}`;
+			}
+		}
+	} else if (castLevel != null && castLevel > spellLevel && entries.length) {
+		const h = entries[0];
+		const extra = h.dice?.diceString;
+		const step = h.level && h.level > 0 ? h.level : 1;
+		if (extra) dice = addDice(base, extra, Math.floor((castLevel - spellLevel) / step));
+	}
+	return { dice, type: mod.subType ?? "" };
+}
+
+function capitalize(s: string): string {
+	return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+}
+
+// "Effect" column: damage, conditions, or the spell's tags (Buff, Debuff, ...).
+function spellEffect(def: DdbDefinition, dmg: { dice: string | null; type: string }): string {
+	const parts: string[] = [];
+	if (dmg.dice) parts.push(`${dmg.dice}${dmg.type ? ` ${capitalize(dmg.type)}` : ""}`);
+	const conditions = (def.conditions ?? [])
+		.map((c) => (c.conditionId != null ? CONDITION_NAMES[c.conditionId] : undefined))
+		.filter((c): c is string => !!c);
+	if (conditions.length) parts.push(conditions.join(", "));
+	if (!parts.length) {
+		const tags = (def.tags ?? []).filter((t) => t !== "Damage");
+		if (tags.length) parts.push(tags.join(", "));
+	}
+	return parts.length ? parts.join("; ") : "—";
+}
 
 // ─── Markdown builder ─────────────────────────────────────────────────────────
 
@@ -983,8 +1112,9 @@ dndbeyond_id: ${char.id}
 	}
 
 	// ── Equipment ───────────────────────────────────────────────────────────
-	if (settings.includeEquipment && ((char.inventory?.length ?? 0) > 0 || (char.customItems?.length ?? 0) > 0)) {
-		md += buildEquipment(char.inventory ?? [], char.customItems ?? []);
+	const customItems = uniqueCustomItems(char);
+	if (settings.includeEquipment && ((char.inventory?.length ?? 0) > 0 || customItems.length > 0)) {
+		md += buildEquipment(char.inventory ?? [], customItems);
 	}
 
 	// ── Actions & Attacks ───────────────────────────────────────────────────
@@ -1000,7 +1130,7 @@ dndbeyond_id: ${char.id}
 
 	// ── Spells ──────────────────────────────────────────────────────────────
 	if (settings.includeSpells) {
-		const spellSection = buildSpells(char, spellcasting, slots);
+		const spellSection = buildSpells(char, spellcasting, slots, totalLevel);
 		if (spellSection) md += spellSection;
 	}
 
@@ -1135,6 +1265,7 @@ function buildActionsSection(actions: CharacterAction[]): string {
 function buildFeatures(char: DdbCharacter): string {
 	let md = `## Features & Traits\n\n`;
 
+	// 1) Class features, grouped by class
 	const classFeatureGroups = getClassFeatureList(char);
 	if (classFeatureGroups.length) {
 		md += `### Class Features\n\n`;
@@ -1148,11 +1279,12 @@ function buildFeatures(char: DdbCharacter): string {
 		}
 	}
 
-	const raceTraits: DdbRacialTrait[] = char.race?.racialTraits ?? [];
-	if (raceTraits.length) {
-		md += `### Racial Traits\n\n`;
-		for (const trait of raceTraits) {
-			const def = trait.definition;
+	// 2) Features (feats)
+	const feats: DdbFeat[] = char.feats ?? [];
+	if (feats.length) {
+		md += `### Features\n\n`;
+		for (const feat of feats) {
+			const def = feat.definition;
 			if (!def) continue;
 			md += `**${def.name ?? ""}**\n`;
 			if (def.description) md += `${stripHtml(def.description)}\n`;
@@ -1160,11 +1292,12 @@ function buildFeatures(char: DdbCharacter): string {
 		}
 	}
 
-	const feats: DdbFeat[] = char.feats ?? [];
-	if (feats.length) {
-		md += `### Feats\n\n`;
-		for (const feat of feats) {
-			const def = feat.definition;
+	// 3) Traits (racial traits)
+	const raceTraits: DdbRacialTrait[] = char.race?.racialTraits ?? [];
+	if (raceTraits.length) {
+		md += `### Traits\n\n`;
+		for (const trait of raceTraits) {
+			const def = trait.definition;
 			if (!def) continue;
 			md += `**${def.name ?? ""}**\n`;
 			if (def.description) md += `${stripHtml(def.description)}\n`;
@@ -1185,7 +1318,19 @@ function buildFeatures(char: DdbCharacter): string {
 	return md;
 }
 
-function buildSpells(char: DdbCharacter, spellcasting: Spellcasting | null, slots: Array<{ level: number; max: number; used: number }>): string {
+interface SpellRow {
+	def: DdbDefinition;
+	prepared: boolean;
+	castLevel: number;
+	upcastFrom?: number;
+}
+
+function buildSpells(
+	char: DdbCharacter,
+	spellcasting: Spellcasting | null,
+	slots: Array<{ level: number; max: number; used: number }>,
+	charLevel: number,
+): string {
 	const allSpells: DdbSpell[] = [];
 
 	if (Array.isArray(char.classSpells)) {
@@ -1206,11 +1351,27 @@ function buildSpells(char: DdbCharacter, spellcasting: Spellcasting | null, slot
 		md += `**Spellcasting ability:** ${spellcasting.abilityKey.toUpperCase()} (${signed(spellcasting.mod)}) • **Spell save DC:** ${spellcasting.dc} • **Spell attack:** ${signed(spellcasting.attack)}\n\n`;
 	}
 
-	const byLevel: Map<number, DdbSpell[]> = new Map();
-	for (const spell of allSpells) {
-		const lvl = spell.definition?.level ?? 0;
+	const byLevel: Map<number, SpellRow[]> = new Map();
+	const addRow = (lvl: number, row: SpellRow): void => {
 		if (!byLevel.has(lvl)) byLevel.set(lvl, []);
-		byLevel.get(lvl)?.push(spell);
+		byLevel.get(lvl)?.push(row);
+	};
+	for (const spell of allSpells) {
+		if (!spell.definition) continue;
+		const lvl = spell.definition.level ?? 0;
+		addRow(lvl, { def: spell.definition, prepared: !!spell.prepared, castLevel: lvl });
+	}
+
+	// D&D Beyond lists a spell whose damage grows with the slot (Earth Tremor,
+	// Spray of Cards) once for each higher slot level it can be cast with.
+	const maxSlotLevel = slots.reduce((m, s) => (s.max > 0 ? Math.max(m, s.level) : m), 0);
+	for (const spell of allSpells) {
+		const def = spell.definition;
+		if (!def || !canUpcastDamage(def)) continue;
+		const base = def.level ?? 0;
+		for (let lvl = base + 1; lvl <= maxSlotLevel; lvl++) {
+			addRow(lvl, { def, prepared: !!spell.prepared, castLevel: lvl, upcastFrom: base });
+		}
 	}
 
 	const levelNames = [
@@ -1219,13 +1380,12 @@ function buildSpells(char: DdbCharacter, spellcasting: Spellcasting | null, slot
 		"8th Level", "9th Level",
 	];
 
-	for (const [lvl, spells] of [...byLevel.entries()].sort((a, b) => a[0] - b[0])) {
+	for (const [lvl, rows] of [...byLevel.entries()].sort((a, b) => a[0] - b[0])) {
 		md += `### ${levelNames[lvl] ?? `Level ${lvl}`}\n\n`;
-		md += `| Spell | School | Cast Time | Range | Conc. | Prepared |\n`;
-		md += `|:---|:---|:---|:---|:---:|:---:|\n`;
-		for (const spell of spells) {
-			const def = spell.definition;
-			if (!def) continue;
+		md += `| Spell | School | Cast Time | Range | Hit / DC | Effect | Conc. | Prepared |\n`;
+		md += `|:---|:---|:---|:---|:---:|:---|:---:|:---:|\n`;
+		for (const row of rows) {
+			const def = row.def;
 			const school = def.school ?? "—";
 			const castTime =
 				def.activation?.activationTime != null
@@ -1236,8 +1396,21 @@ function buildSpells(char: DdbCharacter, spellcasting: Spellcasting | null, slot
 					? `${def.range.rangeValue} ft`
 					: def.range?.origin ?? "—";
 			const conc = def.concentration ? "✓" : "—";
-			const prepared = spell.prepared ? "✓" : "—";
-			md += `| **${def.name ?? ""}** | ${school} | ${castTime} | ${range} | ${conc} | ${prepared} |\n`;
+			const prepared = row.prepared ? "✓" : "—";
+
+			let hitDc = "—";
+			if (spellcasting) {
+				if (def.requiresAttackRoll) {
+					hitDc = signed(spellcasting.attack);
+				} else if (def.requiresSavingThrow) {
+					const saveKey = def.saveDcAbilityId != null ? ABILITY_KEYS[def.saveDcAbilityId - 1] : undefined;
+					hitDc = `${saveKey ? `${saveKey.toUpperCase()} ` : ""}${spellcasting.dc}`;
+				}
+			}
+
+			const effect = spellEffect(def, spellDamageAt(def, charLevel, row.castLevel));
+			const nameCell = `**${def.name ?? ""}**${row.upcastFrom != null ? ` *(${ordinal(row.upcastFrom)}-level spell)*` : ""}`;
+			md += `| ${nameCell} | ${school} | ${castTime} | ${range} | ${hitDc} | ${effect} | ${conc} | ${prepared} |\n`;
 		}
 		md += "\n";
 	}
@@ -1273,23 +1446,15 @@ function buildBackstory(char: DdbCharacter): string {
 
 // ─── Actions extractor ───────────────────────────────────────────────────────
 
-// Damage dice of a spell (first "damage" modifier). Damage cantrips that scale by
-// character level gain dice at levels 5, 11 and 17.
-function spellDamage(def: DdbDefinition, charLevel: number): { dice: string | null; type: string } {
-	const mod = (def.modifiers ?? []).find((m) => m.type === "damage" && m.die?.diceString);
-	const base = mod?.die?.diceString;
-	if (!mod || !base) return { dice: null, type: "" };
-	let dice = base;
-	const hasBeams = (def.atHigherLevels?.additionalAttacks?.length ?? 0) > 0;
-	if ((def.level ?? 0) === 0 && def.scaleType === "characterlevel" && !hasBeams) {
-		const mult = 1 + (charLevel >= 5 ? 1 : 0) + (charLevel >= 11 ? 1 : 0) + (charLevel >= 17 ? 1 : 0);
-		const m = base.match(/^(\d+)d(\d+)$/);
-		if (m) dice = `${parseInt(m[1], 10) * mult}d${m[2]}`;
-	}
-	return { dice, type: mod.subType ?? "" };
-}
-
-function extractActions(char: DdbCharacter, stats: Record<string, number>, pb: number): CharacterAction[] {
+// onlyEquipped = true: the note lists equipped weapons only (as D&D Beyond does).
+// onlyEquipped = false: every weapon is returned with an itemKey, so the Interactive
+// Sheet can show or hide it when the equipped toggle changes, with no new fetch.
+function extractActions(
+	char: DdbCharacter,
+	stats: Record<string, number>,
+	pb: number,
+	onlyEquipped = true,
+): CharacterAction[] {
 	const actions: CharacterAction[] = [];
 	const allMods = getAllModifiers(char);
 	const strMod = abilityMod(stats.str);
@@ -1302,7 +1467,8 @@ function extractActions(char: DdbCharacter, stats: Record<string, number>, pb: n
 
 	for (const item of char.inventory ?? []) {
 		const def = item.definition;
-		if (!def || !item.equipped) continue;
+		if (!def) continue;
+		if (onlyEquipped && !item.equipped) continue;
 
 		// Any weapon: filterType Weapon, an attack type, or custom/magic weapons with weaponBehaviors.
 		const hasWeaponBehaviors = Array.isArray(def.weaponBehaviors) && def.weaponBehaviors.length > 0;
@@ -1348,6 +1514,7 @@ function extractActions(char: DdbCharacter, stats: Record<string, number>, pb: n
 			range: rangeStr,
 			notes: notes.join(", "),
 			isSpell: false,
+			itemKey: itemKeyOf(def.name),
 		});
 	}
 
@@ -1401,7 +1568,7 @@ function extractActions(char: DdbCharacter, stats: Record<string, number>, pb: n
 	for (const spell of allSpells) {
 		const def = spell.definition;
 		if (!def || (def.level ?? 0) !== 0 || !def.name || seenCantrips.has(def.name)) continue;
-		const dmg = spellDamage(def, charLevel);
+		const dmg = spellDamageAt(def, charLevel);
 		const attacks = def.requiresAttackRoll === true;
 		const saves = def.requiresSavingThrow === true;
 		if (!attacks && !saves && !dmg.dice) continue;
@@ -1412,7 +1579,7 @@ function extractActions(char: DdbCharacter, stats: Record<string, number>, pb: n
 			const saveKey = def.saveDcAbilityId != null ? ABILITY_KEYS[def.saveDcAbilityId - 1] : undefined;
 			noteParts.push(`DC ${spellcasting.dc}${saveKey ? ` ${saveKey.toUpperCase()}` : ""} save`);
 		}
-		if (dmg.type) noteParts.push(dmg.type.charAt(0).toUpperCase() + dmg.type.slice(1));
+		if (dmg.type) noteParts.push(capitalize(dmg.type));
 		if (def.school) noteParts.push(def.school);
 		actions.push({
 			name: def.name,
@@ -2390,14 +2557,40 @@ class FullCharacterSheetModal extends Modal {
 			this.rollBtn(row, `${skill.name} Check`, skill.bonus);
 		}
 
+		// Equipped / unequipped state of every item. Loaded before the Actions section so
+		// toggling an item in Equipment shows or hides its attack right away.
+		const inventory = char.inventory ?? [];
+		const customItems = uniqueCustomItems(char);
+		const eqKey = `dnd-eq-${char.id}`;
+		const loadEq = (): Record<string, boolean> => {
+			try {
+				const raw = this.plugin.pluginState.get(eqKey) ?? "null";
+				const parsed: unknown = JSON.parse(raw);
+				if (parsed !== null && typeof parsed === "object") {
+					return parsed as Record<string, boolean>;
+				}
+				return {};
+			} catch { return {}; }
+		};
+		const saveEq = (d: Record<string, boolean>) => this.plugin.pluginState.set(eqKey, JSON.stringify(d));
+		const eqState: Record<string, boolean> = loadEq();
+		for (const item of inventory) {
+			const def = item.definition; if (!def) continue;
+			const k = itemKeyOf(def.name);
+			if (!(k in eqState)) eqState[k] = item.equipped ?? false;
+		}
+
 		// ════════════════════════════════════════════════════════════════════
-		// ACTIONS & ATTACKS
+		// ACTIONS & ATTACKS (weapons follow the equipped toggles in Equipment)
 		// ════════════════════════════════════════════════════════════════════
-		const actions = extractActions(char, stats, pb);
-		if (actions.length) {
-			const actSection = this.sectionEl(mainCol, "Actions & Attacks");
-			for (const action of actions) {
-				const row = actSection.createDiv();
+		const allActions = extractActions(char, stats, pb, false);
+		const actSection = this.sectionEl(mainCol, "Actions & Attacks");
+		const actList = actSection.createDiv();
+		const renderActions = (): void => {
+			actList.empty();
+			for (const action of allActions) {
+				if (action.itemKey !== undefined && !eqState[action.itemKey]) continue;
+				const row = actList.createDiv();
 				row.addClass("dndbi-cs-action-row");
 				const nameEl = row.createSpan();
 				nameEl.setText(`${action.isSpell ? "✨" : "⚔️"} ${action.name}`);
@@ -2407,10 +2600,11 @@ class FullCharacterSheetModal extends Modal {
 					notesEl.addClass("dndbi-cs-action-notes");
 				}
 				if (action.attackBonus != null) {
+					const atkBonus = action.attackBonus;
 					const atkBtn = row.createEl("button");
-					atkBtn.setText(`🎲 ATK ${this.modStr(action.attackBonus)}`);
+					atkBtn.setText(`🎲 ATK ${this.modStr(atkBonus)}`);
 					atkBtn.addClass("dndbi-cs-atk-btn");
-					atkBtn.addEventListener("click", () => this.rollD20(action.attackBonus!, `${action.name} Attack`));
+					atkBtn.addEventListener("click", () => this.rollD20(atkBonus, `${action.name} Attack`));
 				}
 				const hasDmg = action.damageDice != null || action.damageBonus !== 0;
 				if (hasDmg) {
@@ -2439,7 +2633,8 @@ class FullCharacterSheetModal extends Modal {
 					}
 				}
 			}
-		}
+		};
+		renderActions();
 
 		// ════════════════════════════════════════════════════════════════════
 		// SPELL SLOTS + SPELLS
@@ -2486,6 +2681,7 @@ class FullCharacterSheetModal extends Modal {
 						const pip = pipsEl.createEl("button");
 						const isUsed = i < used;
 						pip.addClass("dndbi-cs-spell-pip");
+						pip.setAttr("title", isUsed ? "Used — click to restore" : "Available — click to use");
 						if (isUsed) { pip.addClass("dndbi-cs-spell-pip--used"); } else { pip.removeClass("dndbi-cs-spell-pip--used"); }
 						pip.addEventListener("click", () => {
 							const cur = usedSlots[lvl] ?? 0;
@@ -2537,7 +2733,9 @@ class FullCharacterSheetModal extends Modal {
 					const school = sRow.createSpan(); school.setText(def.school ?? "");
 					school.addClass("dndbi-cs-spell-school");
 					if (def.concentration) {
+						// "C" marks a concentration spell
 						const conc = sRow.createSpan(); conc.setText("C");
+						conc.setAttr("title", "Concentration");
 						conc.addClass("dndbi-cs-spell-conc");
 					}
 
@@ -2571,28 +2769,12 @@ class FullCharacterSheetModal extends Modal {
 		// ════════════════════════════════════════════════════════════════════
 		// EQUIPMENT
 		// ════════════════════════════════════════════════════════════════════
-		const inventory = char.inventory ?? [];
-		const customItems = char.customItems ?? [];
 		if (inventory.length || customItems.length) {
 			const eqSection = this.sectionEl(mainCol, "Equipment");
-			const eqKey = `dnd-eq-${char.id}`;
-			const loadEq = (): Record<string, boolean> => {
-				try {
-					const raw = this.plugin.pluginState.get(eqKey) ?? "null";
-					const parsed: unknown = JSON.parse(raw);
-					if (parsed !== null && typeof parsed === "object") {
-						return parsed as Record<string, boolean>;
-					}
-					return {};
-				} catch { return {}; }
-			};
-			const saveEq = (d: Record<string, boolean>) => this.plugin.pluginState.set(eqKey, JSON.stringify(d));
-			const eqState: Record<string, boolean> = loadEq();
 
 			for (const item of inventory) {
 				const def = item.definition; if (!def) continue;
-				const itemKey = (def.name ?? "unknown").toLowerCase().replace(/\s+/g, "-");
-				if (!(itemKey in eqState)) eqState[itemKey] = item.equipped ?? false;
+				const itemKey = itemKeyOf(def.name);
 
 				const iRow = eqSection.createDiv();
 				iRow.addClass("dndbi-cs-eq-row");
@@ -2603,7 +2785,13 @@ class FullCharacterSheetModal extends Modal {
 					if (!eqState[itemKey]) { iRow.addClass("dndbi-cs-eq-row--unequipped"); } else { iRow.removeClass("dndbi-cs-eq-row--unequipped"); }
 				};
 				toggle.addClass("dndbi-cs-eq-toggle");
-				toggle.addEventListener("click", () => { eqState[itemKey] = !eqState[itemKey]; saveEq(eqState); renderToggle(); });
+				toggle.addEventListener("click", () => {
+					eqState[itemKey] = !eqState[itemKey];
+					saveEq(eqState);
+					renderToggle();
+					// Show or hide this weapon's attack without fetching from D&D Beyond again.
+					renderActions();
+				});
 				renderToggle();
 
 				const itemName = iRow.createSpan(); itemName.setText(def.name ?? "Unknown");
@@ -2632,7 +2820,7 @@ class FullCharacterSheetModal extends Modal {
 				}
 			}
 
-			// Custom items (e.g. a Crystal Orb or gems added by hand on D&D Beyond)
+			// Custom items not already listed in the inventory
 			for (const item of customItems) {
 				const iRow = eqSection.createDiv();
 				iRow.addClass("dndbi-cs-eq-row");
@@ -2649,13 +2837,21 @@ class FullCharacterSheetModal extends Modal {
 		}
 
 		// ════════════════════════════════════════════════════════════════════
-		// FEATURES & TRAITS (expandable, with 5etools lookup)
+		// FEATURES & TRAITS — one section with three sub-headings:
+		//   Class Features (grouped by class), Features (feats), Traits (racial)
 		// ════════════════════════════════════════════════════════════════════
 		const racialTraits = char.race?.racialTraits ?? [];
 		const feats: DdbFeat[] = char.feats ?? [];
+		const featureGroups = getClassFeatureList(char);
 
-		if (racialTraits.length || feats.length) {
+		if (classes.length || racialTraits.length || feats.length) {
 			const featSection = this.sectionEl(mainCol, "Features & Traits");
+
+			const subHeading = (title: string): void => {
+				const h = featSection.createDiv();
+				h.setText(title);
+				h.addClass("dndbi-cs-subsect-hdr");
+			};
 
 			const makeFeat = (name: string, rawDesc: string | undefined, fetchType: "classfeature" | "races") => {
 				const card = featSection.createDiv();
@@ -2708,46 +2904,40 @@ class FullCharacterSheetModal extends Modal {
 				}
 			};
 
-			for (const t of racialTraits) {
-				if (t.definition?.name) makeFeat(t.definition.name, t.definition.description, "races");
-			}
-			for (const f of feats) {
-				if (f.definition?.name) makeFeat(f.definition.name, f.definition.description, "classfeature");
-			}
-		}
-
-		// ════════════════════════════════════════════════════════════════════
-		// CLASS FEATURES (expandable; only features at or below the class level)
-		// ════════════════════════════════════════════════════════════════════
-		const classFeatureSection = this.sectionEl(mainCol, "Class Features");
-		const featureGroups = getClassFeatureList(char);
-		if (featureGroups.length) {
-			for (const group of featureGroups) {
-				const clsHdr = classFeatureSection.createDiv(); clsHdr.setText(`${group.className} (Level ${group.level})`);
-				clsHdr.addClass("dndbi-cs-cls-hdr");
-				for (const feature of group.features) {
-					const card = classFeatureSection.createDiv();
-					card.addClass("dndbi-cs-feat-card");
-					const hdr = card.createDiv();
-					hdr.addClass("dndbi-cs-feat-hdr");
-					const hdrSpan = hdr.createSpan(); hdrSpan.setText(feature.name); hdrSpan.addClass("dndbi-cs-feat-hdr-name");
-					const chevron = hdr.createSpan(); chevron.setText("▶"); chevron.addClass("dndbi-cs-feat-chevron");
-					const body = card.createDiv();
-					body.addClass("dndbi-cs-feat-body");
-					body.setText(stripHtml(feature.description) || "No description available.");
-					let open = false;
-					hdr.addEventListener("click", () => {
-						open = !open;
-						if (open) { body.addClass("dndbi-cs-feat-body--open"); chevron.addClass("dndbi-cs-feat-chevron--open"); }
-						else { body.removeClass("dndbi-cs-feat-body--open"); chevron.removeClass("dndbi-cs-feat-chevron--open"); }
-					});
+			// 1) Class Features (only features at or below the class level)
+			if (classes.length) {
+				subHeading("Class Features");
+				if (featureGroups.length) {
+					for (const group of featureGroups) {
+						const clsHdr = featSection.createDiv(); clsHdr.setText(`${group.className} (Level ${group.level})`);
+						clsHdr.addClass("dndbi-cs-cls-hdr");
+						for (const feature of group.features) {
+							makeFeat(feature.name, feature.description, "classfeature");
+						}
+					}
+				} else {
+					// Rebuilt after a restart: no feature data until the next refresh.
+					for (const cls of classes) {
+						const clsHdr = featSection.createDiv(); clsHdr.setText(`${cls.definition?.name ?? "Unknown"} (Level ${cls.level ?? 0})`);
+						clsHdr.addClass("dndbi-cs-cls-hdr");
+					}
 				}
 			}
-		} else {
-			for (const cls of char.classes ?? []) {
-				const className = cls.definition?.name ?? "Unknown";
-				const clsHdr = classFeatureSection.createDiv(); clsHdr.setText(`${className} (Level ${cls.level ?? 0})`);
-				clsHdr.addClass("dndbi-cs-cls-hdr");
+
+			// 2) Features (feats)
+			if (feats.length) {
+				subHeading("Features");
+				for (const f of feats) {
+					if (f.definition?.name) makeFeat(f.definition.name, f.definition.description, "classfeature");
+				}
+			}
+
+			// 3) Traits (racial traits)
+			if (racialTraits.length) {
+				subHeading("Traits");
+				for (const t of racialTraits) {
+					if (t.definition?.name) makeFeat(t.definition.name, t.definition.description, "races");
+				}
 			}
 		}
 
